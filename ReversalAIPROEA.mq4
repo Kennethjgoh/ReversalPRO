@@ -43,6 +43,8 @@ input int S1_CloseOrderLevel = 7;           // S1: Minimum positions for DD Redu
 input string S2_SEPARATOR = "===== STRATEGY 2: NO DCA + SL =====";  // Strategy 2 Settings
 input double S2_TPPoints = 750;             // S2: Take Profit in points
 input double S2_SLPoints = 600;             // S2: Stop Loss in points
+input double S2_LotMultiplier = 2.0;        // S2: Lot multiplier after stop loss
+input bool S2_ResetAfterTP = true;          // S2: Reset multiplier after take profit
 
 // === COMMON PARAMETERS ===
 input string COMMON_SEPARATOR = "===== COMMON PARAMETERS =====";  // Common Settings
@@ -106,6 +108,11 @@ double ReducedTP = 100;
 // Persistent Level Counters - NEVER RESET
 int NextBuyLevel = 1;   // Next level number for buy orders
 int NextSellLevel = 1;  // Next level number for sell orders
+
+// Strategy 2: Lot Multiplier Tracking
+double S2_CurrentBuyMultiplier = 1.0;   // Current multiplier for buy orders
+double S2_CurrentSellMultiplier = 1.0;  // Current multiplier for sell orders
+int S2_LastProcessedTicket = -1;        // Last processed closed order ticket
 
 // Panel position and size
 int PanelX = 20;
@@ -422,14 +429,20 @@ void OnTick()
    
    // OPTIMIZATION: Update cache first
    UpdateCache();
-   
+
+   // Check S2 Order History (only for Strategy 2)
+   if(CurrentStrategy == STRATEGY_NO_DCA_SL)
+   {
+      CheckS2OrderHistory();
+   }
+
    // OPTIMIZATION: Update panel less frequently
    if(tick_counter % update_frequency == 0 || panel_data_changed)
    {
       UpdatePanelOptimized();
       panel_data_changed = false;
    }
-   
+
    // Check DD Reducer FIRST (only for Strategy 1)
    if(CurrentStrategy == STRATEGY_DCA_GRID)
    {
@@ -518,6 +531,120 @@ double GetBaseLotSize()
 }
 
 //+------------------------------------------------------------------+
+//| Check Order History for S2 Stop Loss / Take Profit              |
+//+------------------------------------------------------------------+
+void CheckS2OrderHistory()
+{
+   // Only for Strategy 2
+   if(CurrentStrategy != STRATEGY_NO_DCA_SL) return;
+
+   // Check order history for recently closed orders
+   int total = OrdersHistoryTotal();
+
+   for(int i = total - 1; i >= 0; i--)
+   {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_HISTORY)) continue;
+
+      // Only process our orders
+      if(OrderSymbol() != Symbol() || OrderMagicNumber() != MagicNumber) continue;
+
+      // Skip if already processed
+      if(OrderTicket() == S2_LastProcessedTicket) break;
+
+      // Only process the most recent closed order
+      if(OrderCloseTime() == 0) continue;
+
+      int orderType = OrderType();
+      double openPrice = OrderOpenPrice();
+      double closePrice = OrderClosePrice();
+      double orderSL = OrderStopLoss();
+      double orderTP = OrderTakeProfit();
+      double profit = OrderProfit() + OrderSwap() + OrderCommission();
+
+      // Determine if this was a stop loss or take profit
+      bool isStopLoss = false;
+      bool isTakeProfit = false;
+
+      // For BUY orders
+      if(orderType == OP_BUY)
+      {
+         // Stop loss hit if close price is near SL
+         if(orderSL > 0 && MathAbs(closePrice - orderSL) < 10 * Point)
+         {
+            isStopLoss = true;
+         }
+         // Take profit hit if close price is near TP
+         else if(orderTP > 0 && MathAbs(closePrice - orderTP) < 10 * Point)
+         {
+            isTakeProfit = true;
+         }
+         // Also check profit/loss
+         else if(profit < 0)
+         {
+            isStopLoss = true;
+         }
+         else if(profit > 0)
+         {
+            isTakeProfit = true;
+         }
+
+         // Update multiplier for next BUY order
+         if(isStopLoss)
+         {
+            S2_CurrentBuyMultiplier = S2_CurrentBuyMultiplier * S2_LotMultiplier;
+            Print("S2: BUY Stop Loss detected. Multiplier increased to ", S2_CurrentBuyMultiplier);
+         }
+         else if(isTakeProfit && S2_ResetAfterTP)
+         {
+            S2_CurrentBuyMultiplier = 1.0;
+            Print("S2: BUY Take Profit detected. Multiplier reset to 1.0");
+         }
+      }
+      // For SELL orders
+      else if(orderType == OP_SELL)
+      {
+         // Stop loss hit if close price is near SL
+         if(orderSL > 0 && MathAbs(closePrice - orderSL) < 10 * Point)
+         {
+            isStopLoss = true;
+         }
+         // Take profit hit if close price is near TP
+         else if(orderTP > 0 && MathAbs(closePrice - orderTP) < 10 * Point)
+         {
+            isTakeProfit = true;
+         }
+         // Also check profit/loss
+         else if(profit < 0)
+         {
+            isStopLoss = true;
+         }
+         else if(profit > 0)
+         {
+            isTakeProfit = true;
+         }
+
+         // Update multiplier for next SELL order
+         if(isStopLoss)
+         {
+            S2_CurrentSellMultiplier = S2_CurrentSellMultiplier * S2_LotMultiplier;
+            Print("S2: SELL Stop Loss detected. Multiplier increased to ", S2_CurrentSellMultiplier);
+         }
+         else if(isTakeProfit && S2_ResetAfterTP)
+         {
+            S2_CurrentSellMultiplier = 1.0;
+            Print("S2: SELL Take Profit detected. Multiplier reset to 1.0");
+         }
+      }
+
+      // Mark this ticket as processed
+      S2_LastProcessedTicket = OrderTicket();
+
+      // Only process the most recent order
+      break;
+   }
+}
+
+//+------------------------------------------------------------------+
 //| Open Buy Order                                                   |
 //+------------------------------------------------------------------+
 void OpenBuyOrder()
@@ -573,7 +700,7 @@ void OpenBuyOrder()
    
    // Calculate lot size based on DCA level and multiplier
    double currentLotSize = GetBaseLotSize();  // Use money management calculation
-   
+
    // Apply multiplier for DCA orders (Strategy 1 only)
    if(CurrentStrategy == STRATEGY_DCA_GRID && cache.buy_count > 0)
    {
@@ -582,7 +709,14 @@ void OpenBuyOrder()
          currentLotSize = currentLotSize * Multiplier;
       }
    }
-   
+
+   // Apply multiplier after stop loss (Strategy 2 only)
+   if(CurrentStrategy == STRATEGY_NO_DCA_SL)
+   {
+      currentLotSize = currentLotSize * S2_CurrentBuyMultiplier;
+      Print("S2 Buy: Base lot=", GetBaseLotSize(), " Multiplier=", S2_CurrentBuyMultiplier, " Final lot=", currentLotSize);
+   }
+
    // Normalize lot size to broker requirements
    double min_lot = MarketInfo(Symbol(), MODE_MINLOT);
    double max_lot = MarketInfo(Symbol(), MODE_MAXLOT);
@@ -678,7 +812,7 @@ void OpenSellOrder()
    
    // Calculate lot size based on DCA level and multiplier
    double currentLotSize = GetBaseLotSize();  // Use money management calculation
-   
+
    // Apply multiplier for DCA orders (Strategy 1 only)
    if(CurrentStrategy == STRATEGY_DCA_GRID && cache.sell_count > 0)
    {
@@ -687,16 +821,23 @@ void OpenSellOrder()
          currentLotSize = currentLotSize * Multiplier;
       }
    }
-   
+
+   // Apply multiplier after stop loss (Strategy 2 only)
+   if(CurrentStrategy == STRATEGY_NO_DCA_SL)
+   {
+      currentLotSize = currentLotSize * S2_CurrentSellMultiplier;
+      Print("S2 Sell: Base lot=", GetBaseLotSize(), " Multiplier=", S2_CurrentSellMultiplier, " Final lot=", currentLotSize);
+   }
+
    // Normalize lot size to broker requirements
    double min_lot = MarketInfo(Symbol(), MODE_MINLOT);
    double max_lot = MarketInfo(Symbol(), MODE_MAXLOT);
    double lot_step = MarketInfo(Symbol(), MODE_LOTSTEP);
-   
+
    currentLotSize = MathMax(min_lot, currentLotSize);
    currentLotSize = MathMin(max_lot, currentLotSize);
    currentLotSize = NormalizeDouble(currentLotSize / lot_step, 0) * lot_step;
-   
+
    // Use persistent level counter
    int order_level = NextSellLevel;
    string comment = "Sell L" + IntegerToString(order_level) + " [S" + IntegerToString(CurrentStrategy) + "]";
