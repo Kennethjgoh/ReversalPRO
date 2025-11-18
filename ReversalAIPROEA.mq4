@@ -43,6 +43,8 @@ input int S1_CloseOrderLevel = 7;           // S1: Minimum positions for DD Redu
 input string S2_SEPARATOR = "===== STRATEGY 2: NO DCA + SL =====";  // Strategy 2 Settings
 input double S2_TPPoints = 750;             // S2: Take Profit in points
 input double S2_SLPoints = 600;             // S2: Stop Loss in points
+input double S2_LossMultiplier = 2.0;       // S2: Lot multiplier after SL hit
+input int S2_MaxMultiplierLevel = 5;        // S2: Max consecutive multiplications
 
 // === COMMON PARAMETERS ===
 input string COMMON_SEPARATOR = "===== COMMON PARAMETERS =====";  // Common Settings
@@ -102,6 +104,12 @@ bool MoneyManagementEnabled = false;
 bool TPReductionEnabled = true;
 int TPReductionPositions = 6;
 double ReducedTP = 100;
+
+// Strategy 2: Consecutive Loss Tracking for Martingale
+int S2_BuyConsecutiveLosses = 0;    // Consecutive SL hits on buy orders
+int S2_SellConsecutiveLosses = 0;   // Consecutive SL hits on sell orders
+int S2_LastBuyTicket = 0;           // Last buy order ticket
+int S2_LastSellTicket = 0;          // Last sell order ticket
 
 // Persistent Level Counters - NEVER RESET
 int NextBuyLevel = 1;   // Next level number for buy orders
@@ -422,14 +430,17 @@ void OnTick()
    
    // OPTIMIZATION: Update cache first
    UpdateCache();
-   
+
+   // Check Strategy 2 order history for SL/TP closes
+   CheckS2OrderHistory();
+
    // OPTIMIZATION: Update panel less frequently
    if(tick_counter % update_frequency == 0 || panel_data_changed)
    {
       UpdatePanelOptimized();
       panel_data_changed = false;
    }
-   
+
    // Check DD Reducer FIRST (only for Strategy 1)
    if(CurrentStrategy == STRATEGY_DCA_GRID)
    {
@@ -518,6 +529,112 @@ double GetBaseLotSize()
 }
 
 //+------------------------------------------------------------------+
+//| Check Strategy 2 Order History for SL/TP Closes                  |
+//+------------------------------------------------------------------+
+void CheckS2OrderHistory()
+{
+   if(CurrentStrategy != STRATEGY_NO_DCA_SL) return;
+
+   // Check for closed buy orders
+   if(S2_LastBuyTicket > 0)
+   {
+      // Check if our last buy order is still open
+      bool found = false;
+      for(int i = 0; i < OrdersTotal(); i++)
+      {
+         if(OrderSelect(i, SELECT_BY_POS, MODE_TRADES) &&
+            OrderTicket() == S2_LastBuyTicket)
+         {
+            found = true;
+            break;
+         }
+      }
+
+      // If not found in open orders, check history
+      if(!found)
+      {
+         if(OrderSelect(S2_LastBuyTicket, SELECT_BY_TICKET, MODE_HISTORY))
+         {
+            double profit = OrderProfit() + OrderSwap() + OrderCommission();
+
+            if(profit < 0)  // Loss - SL hit
+            {
+               S2_BuyConsecutiveLosses++;
+               if(S2_BuyConsecutiveLosses > S2_MaxMultiplierLevel)
+                  S2_BuyConsecutiveLosses = S2_MaxMultiplierLevel;
+               Print("S2 Buy SL Hit! Consecutive losses: ", S2_BuyConsecutiveLosses);
+            }
+            else  // Win - TP hit
+            {
+               S2_BuyConsecutiveLosses = 0;
+               Print("S2 Buy TP Hit! Resetting consecutive losses to 0");
+            }
+         }
+         S2_LastBuyTicket = 0;  // Reset tracker
+      }
+   }
+
+   // Check for closed sell orders
+   if(S2_LastSellTicket > 0)
+   {
+      // Check if our last sell order is still open
+      bool found = false;
+      for(int i = 0; i < OrdersTotal(); i++)
+      {
+         if(OrderSelect(i, SELECT_BY_POS, MODE_TRADES) &&
+            OrderTicket() == S2_LastSellTicket)
+         {
+            found = true;
+            break;
+         }
+      }
+
+      // If not found in open orders, check history
+      if(!found)
+      {
+         if(OrderSelect(S2_LastSellTicket, SELECT_BY_TICKET, MODE_HISTORY))
+         {
+            double profit = OrderProfit() + OrderSwap() + OrderCommission();
+
+            if(profit < 0)  // Loss - SL hit
+            {
+               S2_SellConsecutiveLosses++;
+               if(S2_SellConsecutiveLosses > S2_MaxMultiplierLevel)
+                  S2_SellConsecutiveLosses = S2_MaxMultiplierLevel;
+               Print("S2 Sell SL Hit! Consecutive losses: ", S2_SellConsecutiveLosses);
+            }
+            else  // Win - TP hit
+            {
+               S2_SellConsecutiveLosses = 0;
+               Print("S2 Sell TP Hit! Resetting consecutive losses to 0");
+            }
+         }
+         S2_LastSellTicket = 0;  // Reset tracker
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Get Strategy 2 Lot Multiplier                                    |
+//+------------------------------------------------------------------+
+double GetS2LotMultiplier(int order_type)
+{
+   if(CurrentStrategy != STRATEGY_NO_DCA_SL) return 1.0;
+
+   int losses = (order_type == OP_BUY) ? S2_BuyConsecutiveLosses : S2_SellConsecutiveLosses;
+
+   if(losses == 0) return 1.0;
+
+   // Calculate multiplier: base * (multiplier ^ losses)
+   double mult = MathPow(S2_LossMultiplier, losses);
+
+   Print("S2 Lot Multiplier for ", (order_type == OP_BUY ? "Buy" : "Sell"),
+         ": ", mult, " (", losses, " consecutive losses)");
+
+   return mult;
+}
+
+//+------------------------------------------------------------------+
 //| Open Buy Order                                                   |
 //+------------------------------------------------------------------+
 void OpenBuyOrder()
@@ -582,6 +699,13 @@ void OpenBuyOrder()
          currentLotSize = currentLotSize * Multiplier;
       }
    }
+
+   // Apply S2 loss multiplier (martingale for Strategy 2)
+   if(CurrentStrategy == STRATEGY_NO_DCA_SL)
+   {
+      double s2Mult = GetS2LotMultiplier(OP_BUY);
+      currentLotSize = currentLotSize * s2Mult;
+   }
    
    // Normalize lot size to broker requirements
    double min_lot = MarketInfo(Symbol(), MODE_MINLOT);
@@ -610,7 +734,14 @@ void OpenBuyOrder()
       UpdateStatus("Buy L" + IntegerToString(order_level) + " opened: " + DoubleToStr(currentLotSize, 2) + " lots");
       Print("Buy order opened successfully. Ticket=", ticket, " Level=", order_level);
       Print("Next Buy Level will be: L", NextBuyLevel);
-      
+
+      // Store ticket for S2 loss tracking
+      if(CurrentStrategy == STRATEGY_NO_DCA_SL)
+      {
+         S2_LastBuyTicket = ticket;
+         Print("S2 Buy ticket stored: ", ticket, " Consecutive losses: ", S2_BuyConsecutiveLosses);
+      }
+
       // OPTIMIZATION: Invalidate cache after order
       InvalidateCache();
    }
@@ -687,24 +818,31 @@ void OpenSellOrder()
          currentLotSize = currentLotSize * Multiplier;
       }
    }
-   
+
+   // Apply S2 loss multiplier (martingale for Strategy 2)
+   if(CurrentStrategy == STRATEGY_NO_DCA_SL)
+   {
+      double s2Mult = GetS2LotMultiplier(OP_SELL);
+      currentLotSize = currentLotSize * s2Mult;
+   }
+
    // Normalize lot size to broker requirements
    double min_lot = MarketInfo(Symbol(), MODE_MINLOT);
    double max_lot = MarketInfo(Symbol(), MODE_MAXLOT);
    double lot_step = MarketInfo(Symbol(), MODE_LOTSTEP);
-   
+
    currentLotSize = MathMax(min_lot, currentLotSize);
    currentLotSize = MathMin(max_lot, currentLotSize);
    currentLotSize = NormalizeDouble(currentLotSize / lot_step, 0) * lot_step;
-   
+
    // Use persistent level counter
    int order_level = NextSellLevel;
    string comment = "Sell L" + IntegerToString(order_level) + " [S" + IntegerToString(CurrentStrategy) + "]";
    Print("Sell Order: Level=", order_level, " Lots=", currentLotSize, " Price=", price);
-   
-   int ticket = OrderSend(Symbol(), OP_SELL, currentLotSize, price, 3, sl, tp, 
+
+   int ticket = OrderSend(Symbol(), OP_SELL, currentLotSize, price, 3, sl, tp,
                          comment, MagicNumber, 0, SellColor);
-   
+
    if(ticket > 0)
    {
       TotalTradesCount++;
@@ -715,7 +853,14 @@ void OpenSellOrder()
       UpdateStatus("Sell L" + IntegerToString(order_level) + " opened: " + DoubleToStr(currentLotSize, 2) + " lots");
       Print("Sell order opened successfully. Ticket=", ticket, " Level=", order_level);
       Print("Next Sell Level will be: L", NextSellLevel);
-      
+
+      // Store ticket for S2 loss tracking
+      if(CurrentStrategy == STRATEGY_NO_DCA_SL)
+      {
+         S2_LastSellTicket = ticket;
+         Print("S2 Sell ticket stored: ", ticket, " Consecutive losses: ", S2_SellConsecutiveLosses);
+      }
+
       // OPTIMIZATION: Invalidate cache after order
       InvalidateCache();
    }
@@ -2752,6 +2897,11 @@ void SaveRuntimeValues()
    GlobalVariableSet("EA_TPReductionEnabled", TPReductionEnabled ? 1 : 0);
    GlobalVariableSet("EA_TPReductionPositions", TPReductionPositions);
    GlobalVariableSet("EA_ReducedTP", ReducedTP);
+   // Save S2 consecutive loss counters
+   GlobalVariableSet("EA_S2_BuyConsecutiveLosses", S2_BuyConsecutiveLosses);
+   GlobalVariableSet("EA_S2_SellConsecutiveLosses", S2_SellConsecutiveLosses);
+   GlobalVariableSet("EA_S2_LastBuyTicket", S2_LastBuyTicket);
+   GlobalVariableSet("EA_S2_LastSellTicket", S2_LastSellTicket);
    // Save level counters
    SaveLevelCounters();
    
@@ -2793,6 +2943,15 @@ void LoadRuntimeValues()
       TPReductionPositions = (int)GlobalVariableGet("EA_TPReductionPositions");
    if(GlobalVariableCheck("EA_ReducedTP"))
       ReducedTP = GlobalVariableGet("EA_ReducedTP");
+   // Load S2 consecutive loss counters
+   if(GlobalVariableCheck("EA_S2_BuyConsecutiveLosses"))
+      S2_BuyConsecutiveLosses = (int)GlobalVariableGet("EA_S2_BuyConsecutiveLosses");
+   if(GlobalVariableCheck("EA_S2_SellConsecutiveLosses"))
+      S2_SellConsecutiveLosses = (int)GlobalVariableGet("EA_S2_SellConsecutiveLosses");
+   if(GlobalVariableCheck("EA_S2_LastBuyTicket"))
+      S2_LastBuyTicket = (int)GlobalVariableGet("EA_S2_LastBuyTicket");
+   if(GlobalVariableCheck("EA_S2_LastSellTicket"))
+      S2_LastSellTicket = (int)GlobalVariableGet("EA_S2_LastSellTicket");
    // Load level counters
    LoadLevelCounters();
 }
